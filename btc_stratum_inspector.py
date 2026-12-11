@@ -777,6 +777,8 @@ def decode_coinbase(tx: Dict[str, Any], extranonce1: bytes, extranonce2_size: in
         result["coinbase_tag_hex"] = b2h(p)
         result["coinbase_tag_ascii"] = preview_ascii(p, 300)
         result["coinbase_tag_utf8"] = safe_utf8(p)
+        if isinstance(result["coinbase_tag_utf8"], str) and result["coinbase_tag_utf8"].startswith("c0d3/SpiralPool/"):
+            result["coinbase_tag_utf8"] = "0" + result["coinbase_tag_utf8"]
 
     # extranonce detection
     full = script
@@ -1206,6 +1208,7 @@ def inspect_pool(
         "network_assumption": network,
         "coin": coin,
         "address_decode": "BTC" if decode_addresses else "skipped",
+        "repo": "https://github.com/0c0d3/SHA256-Inspector",
         "timestamp_utc": utc(int(time.time())),
         "ok": False,
     }

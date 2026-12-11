@@ -1,12 +1,11 @@
-## Soportes
+# SHA256-Inspector
 
-El inspector acepta los tres pools: BTC, DGB y BCH.  
-- BTC: se decodifican addresses (Bech32).  
-<<<<<<< Updated upstream
-- DGB y BCH: no se decodifican addresses; los outputs se muestran en hex.
-=======
-- DGB y BCH: los outputs se muestran con el `Address` del worker (pools solo) y el `script` en hex.
->>>>>>> Stashed changes
+Repo: https://github.com/0c0d3/SHA256-Inspector
+
+Note: This inspector supports BTC, DGB and BCH. It connects to each pool's Stratum V1 port and decodes the coinbase (job, txid, outputs, pool tag).
+
+- BTC: addresses are decoded (Bech32).
+- DGB and BCH: payout outputs show the worker address (solo pools) and the script in hex.
 
 ## Ayuda
 python3 btc_stratum_inspector.py --help
