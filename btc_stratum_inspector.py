@@ -1301,10 +1301,15 @@ def inspect_pool(
         tx = parse_tx(h2b(cb["coinbase_raw_hex"]))
         if not decode_addresses:
             # For DGB/BCH we only keep the script hex; no address decoding.
+            # For solo pools the payout outputs go to the worker address,
+            # except witness_commitment (OP_RETURN 0xaa) and op_return (OP_RETURN 0x14).
             for v in tx.get("vouts", []):
                 spk = v.get("script_pubkey")
                 if isinstance(spk, dict) and "hex" in spk:
-                    v["script_pubkey"] = {"hex": spk["hex"]}
+                    hx = str(spk.get("hex") or "")
+                    v["script_pubkey"] = {"hex": hx}
+                    if not hx.startswith("6a"):
+                        v["script_pubkey"]["address"] = worker
         # enrich output script addresses for selected network
         if decode_addresses:
             for v in tx.get("vouts", []):

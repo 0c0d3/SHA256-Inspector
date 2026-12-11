@@ -2,7 +2,11 @@
 
 El inspector acepta los tres pools: BTC, DGB y BCH.  
 - BTC: se decodifican addresses (Bech32).  
+<<<<<<< Updated upstream
 - DGB y BCH: no se decodifican addresses; los outputs se muestran en hex.
+=======
+- DGB y BCH: los outputs se muestran con el `Address` del worker (pools solo) y el `script` en hex.
+>>>>>>> Stashed changes
 
 ## Ayuda
 python3 btc_stratum_inspector.py --help
