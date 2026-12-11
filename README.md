@@ -1,4 +1,10 @@
-ayuda
+## Soportes
+
+El inspector acepta los tres pools: BTC, DGB y BCH.  
+- BTC: se decodifican addresses (Bech32).  
+- DGB y BCH: no se decodifican addresses; los outputs se muestran en hex.
+
+## Ayuda
 python3 btc_stratum_inspector.py --help
 
 pools de ejemplo
