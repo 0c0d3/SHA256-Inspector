@@ -1172,6 +1172,18 @@ def build_coinbase(notify: Dict[str, Any], extranonce1: bytes, extranonce2_size:
     }
 
 
+def detect_coin(host: str) -> str:
+    """Detect the coin from the target host (best effort)."""
+    h = (host or "").lower()
+    if "btcsolo" in h or "ckpool" in h:
+        return "BTC"
+    if "dgbsolo" in h:
+        return "DGB"
+    if "solobch" in h:
+        return "BCH"
+    return "BTC"
+
+
 def inspect_pool(
     host: str,
     port: int,
@@ -1183,6 +1195,8 @@ def inspect_pool(
     insecure: bool,
     network: str,
 ) -> Dict[str, Any]:
+    coin = detect_coin(host)
+    decode_addresses = (coin == "BTC")
     client = StratumClient(host=host, port=port, tls=tls, timeout=timeout, debug=debug, insecure=insecure)
     report: Dict[str, Any] = {
         "tool": "btc-stratum-inspector",
@@ -1190,6 +1204,8 @@ def inspect_pool(
         "target": {"host": host, "port": port, "tls": tls},
         "worker": worker,
         "network_assumption": network,
+        "coin": coin,
+        "address_decode": "BTC" if decode_addresses else "skipped",
         "timestamp_utc": utc(int(time.time())),
         "ok": False,
     }
@@ -1283,13 +1299,20 @@ def inspect_pool(
 
         # parse coinbase tx
         tx = parse_tx(h2b(cb["coinbase_raw_hex"]))
+        if not decode_addresses:
+            # For DGB/BCH we only keep the script hex; no address decoding.
+            for v in tx.get("vouts", []):
+                spk = v.get("script_pubkey")
+                if isinstance(spk, dict) and "hex" in spk:
+                    v["script_pubkey"] = {"hex": spk["hex"]}
         # enrich output script addresses for selected network
-        for v in tx.get("vouts", []):
-            spk = v.get("script_pubkey")
-            if isinstance(spk, dict) and "hex" in spk:
-                decoded = decode_script_pubkey(h2b(spk["hex"]), network=network)
-                # keep both: generic + network-specific
-                v["script_pubkey"] = decoded
+        if decode_addresses:
+            for v in tx.get("vouts", []):
+                spk = v.get("script_pubkey")
+                if isinstance(spk, dict) and "hex" in spk:
+                    decoded = decode_script_pubkey(h2b(spk["hex"]), network=network)
+                    # keep both: generic + network-specific
+                    v["script_pubkey"] = decoded
         report["coinbase_tx"] = tx
         report["coinbase_decoded"] = decode_coinbase(tx, extranonce1, extranonce2_size)
 
