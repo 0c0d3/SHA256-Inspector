@@ -2,24 +2,31 @@
 
 Repo: https://github.com/0c0d3/SHA256-Inspector
 
-Note: This inspector supports BTC, DGB and BCH. It connects to each pool's Stratum V1 port and decodes the coinbase (job, txid, outputs, pool tag).
+Note: This inspector supports BTC, DGB, BCH and XEC. It connects to each pool's Stratum V1 port and decodes the coinbase (job, txid, outputs, pool tag).
 
-- BTC: addresses are decoded (Bech32).
-- DGB and BCH: payout outputs show the worker address (solo pools) and the script in hex.
+- BTC: base58 (P2PKH/P2SH) and Bech32/Bech32m (segwit).
+- DGB: base58 (`D…`) and Bech32 (`dgb1…`).
+- BCH: CashAddr (`bitcoincash:…`).
+- XEC: CashAddr (`ecash:…`), amounts shown in XEC (2 decimals).
 
-## Ayuda
+Every payout output is decoded from its script with the coin's own address format (no
+assumptions). The coin is detected from the hostname, or from the Stratum V1 port when using
+a local host (`3333` BCH, `3334` BTC, `3335` DGB, `3336` XEC), so
+`--host 127.0.0.1 --port 3336` works too.
+
+## Help
 python3 btc_stratum_inspector.py --help
 
-pools de ejemplo
+example pools
 python3 btc_stratum_inspector.py --list
 
-inspeccionar un pool BTC
-python3 btc_stratum_inspector.py --host solo.ckpool.org --port 3333 --worker tu wallet
+inspect a BTC pool
+python3 btc_stratum_inspector.py --host solo.ckpool.org --port 3333 --worker your_wallet
 
-salida JSON
+JSON output
 python3 btc_stratum_inspector.py --host solo.ckpool.org --port 3333 --json
 
-modo debug
+debug mode
 python3 btc_stratum_inspector.py --host solo.ckpool.org --port 3333 --debug
 
 ```bash
@@ -135,7 +142,6 @@ What to check:
   - Does the payout address belong to YOU (solo) or to the pool you trust?
   - Does the coinbase tag identify the pool you intended to mine on?
   - Is there a witness commitment? (normal for modern BTC blocks)
-  - Compare height/prevhash with a block explorer to confirm it's BTC mainnet.
-  - If a 'BTC' pool serves unexpected templates/tags/addresses, treat as a red flag.
-
+  - Compare height/prevhash with a block explorer to confirm it's mainnet.
+  - If a pool serves unexpected templates/tags/addresses, treat as a red flag.
 ```

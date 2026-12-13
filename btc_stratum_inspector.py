@@ -159,8 +159,29 @@ def sat_to_btc(sat: int) -> str:
     return f"{sign}{whole}.{frac:08d}"
 
 
+COIN_UNITS = {"BTC": "BTC", "DGB": "DGB", "BCH": "BCH", "XEC": "XEC"}
+# eCash redenominated: 1 XEC = 100 sat (2 decimals). The others use 8.
+COIN_DECIMALS = {"XEC": 2}
+
+
+def coin_unit(coin: Optional[str]) -> str:
+    return COIN_UNITS.get((coin or "BTC").upper(), "BTC")
+
+
+def fmt_coin(sat: int, coin: Optional[str] = "BTC") -> str:
+    unit = coin_unit(coin)
+    dec = COIN_DECIMALS.get(unit, 8)
+    if dec == 8:
+        return f"{sat_to_btc(sat)} {unit} ({sat:,} sat)"
+    scale = 10 ** dec
+    sign = "-" if sat < 0 else ""
+    v = abs(sat)
+    return f"{sign}{v // scale}.{v % scale:0{dec}d} {unit} ({sat:,} sat)"
+
+
+# Backwards-compatible alias used by older call sites.
 def fmt_btc(sat: int) -> str:
-    return f"{sat_to_btc(sat)} BTC ({sat:,} sat)"
+    return fmt_coin(sat, "BTC")
 
 
 def utc(ts: int) -> str:
@@ -210,6 +231,50 @@ def b58check(version: bytes, payload: bytes) -> str:
     raw = version + payload
     chk = hash256(raw)[:4]
     return b58encode(raw + chk)
+
+
+# CashAddr (BCH, eCash) -----------------------------------------------------
+CASHADDR_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+CASHADDR_GENERATORS = [
+    0x98F2BC8E61, 0x79B76D99E2, 0xF33E5FB3C4, 0xAE2EABE2A8, 0x1E4F43E470,
+]
+
+
+def _cashaddr_polymod(values: List[int]) -> int:
+    c = 1
+    for d in values:
+        c0 = c >> 35
+        c = ((c & 0x07FFFFFFFF) << 5) ^ d
+        for i, g in enumerate(CASHADDR_GENERATORS):
+            if (c0 >> i) & 1:
+                c ^= g
+    return c
+
+
+def _convertbits(data, frombits: int, tobits: int, pad: bool = True) -> List[int]:
+    acc = 0
+    bits = 0
+    out: List[int] = []
+    maxv = (1 << tobits) - 1
+    for b in data:
+        acc = (acc << frombits) | b
+        bits += frombits
+        while bits >= tobits:
+            bits -= tobits
+            out.append((acc >> bits) & maxv)
+    if pad and bits:
+        out.append((acc << (tobits - bits)) & maxv)
+    return out
+
+
+def cashaddr_encode(prefix: str, type_bit: int, hash20: bytes) -> str:
+    """Encode a 20-byte hash as CashAddr (type 0 = P2PKH, 1 = P2SH)."""
+    version = type_bit << 3  # hash size 160 bits => size bits 0
+    payload = _convertbits([version] + list(hash20), 8, 5, True)
+    prefix_expanded = [ord(x) & 31 for x in prefix] + [0]
+    checksum = _cashaddr_polymod(prefix_expanded + payload + [0] * 8) ^ 1
+    chk = [(checksum >> (5 * (7 - i))) & 31 for i in range(8)]
+    return prefix + ":" + "".join(CASHADDR_CHARSET[d] for d in payload + chk)
 
 
 BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
@@ -420,10 +485,40 @@ def push_token(data: bytes, max_hex: int) -> str:
     return h
 
 
-def decode_script_pubkey(script: bytes, network: str = "mainnet") -> Dict[str, Any]:
-    hrp = "bc" if network == "mainnet" else "tb" if network in ("testnet", "signet") else "bcrt"
-    p2pkh_ver = b"\x00" if network == "mainnet" else b"\x6f"
-    p2sh_ver = b"\x05" if network == "mainnet" else b"\xc4"
+def _addr_p2pkh(h160: bytes, coin: str, network: str) -> Optional[str]:
+    coin = (coin or "BTC").upper()
+    if coin == "BTC":
+        return b58check(b"\x00" if network == "mainnet" else b"\x6f", h160)
+    if coin == "DGB":
+        return b58check(b"\x1e" if network == "mainnet" else b"\x7e", h160)
+    if coin == "BCH":
+        return cashaddr_encode("bitcoincash" if network == "mainnet" else "bchtest", 0, h160)
+    if coin == "XEC":
+        return cashaddr_encode("ecash" if network == "mainnet" else "ectest", 0, h160)
+    return None
+
+
+def _addr_p2sh(h160: bytes, coin: str, network: str) -> Optional[str]:
+    coin = (coin or "BTC").upper()
+    if coin == "BTC":
+        return b58check(b"\x05" if network == "mainnet" else b"\xc4", h160)
+    if coin == "DGB":
+        return b58check(b"\x3f" if network == "mainnet" else b"\x80", h160)
+    if coin == "BCH":
+        return cashaddr_encode("bitcoincash" if network == "mainnet" else "bchtest", 1, h160)
+    if coin == "XEC":
+        return cashaddr_encode("ecash" if network == "mainnet" else "ectest", 1, h160)
+    return None
+
+
+def decode_script_pubkey(script: bytes, network: str = "mainnet", coin: str = "BTC") -> Dict[str, Any]:
+    coin = (coin or "BTC").upper()
+    if coin == "DGB":
+        hrp = "dgb" if network == "mainnet" else "dgbt"
+    elif coin == "BTC":
+        hrp = "bc" if network == "mainnet" else "tb" if network in ("testnet", "signet") else "bcrt"
+    else:
+        hrp = ""  # BCH/XEC have no segwit addresses
 
     info: Dict[str, Any] = {
         "type": "unknown",
@@ -438,7 +533,7 @@ def decode_script_pubkey(script: bytes, network: str = "mainnet") -> Dict[str, A
         info.update({
             "type": "p2pkh",
             "hash160": b2h(h160),
-            "address": b58check(p2pkh_ver, h160),
+            "address": _addr_p2pkh(h160, coin, network),
         })
         return info
 
@@ -448,7 +543,7 @@ def decode_script_pubkey(script: bytes, network: str = "mainnet") -> Dict[str, A
         info.update({
             "type": "p2sh",
             "script_hash": b2h(h160),
-            "address": b58check(p2sh_ver, h160),
+            "address": _addr_p2sh(h160, coin, network),
         })
         return info
 
@@ -459,7 +554,7 @@ def decode_script_pubkey(script: bytes, network: str = "mainnet") -> Dict[str, A
             "type": "p2wpkh_v0",
             "witness_version": 0,
             "witness_program": b2h(prog),
-            "address": encode_segwit(hrp, 0, prog),
+            "address": encode_segwit(hrp, 0, prog) if hrp else None,
         })
         return info
 
@@ -470,7 +565,7 @@ def decode_script_pubkey(script: bytes, network: str = "mainnet") -> Dict[str, A
             "type": "p2wsh_v0",
             "witness_version": 0,
             "witness_program": b2h(prog),
-            "address": encode_segwit(hrp, 0, prog),
+            "address": encode_segwit(hrp, 0, prog) if hrp else None,
         })
         return info
 
@@ -481,7 +576,7 @@ def decode_script_pubkey(script: bytes, network: str = "mainnet") -> Dict[str, A
             "type": "p2tr_v1",
             "witness_version": 1,
             "witness_program": b2h(prog),
-            "address": encode_segwit(hrp, 1, prog),
+            "address": encode_segwit(hrp, 1, prog) if hrp else None,
         })
         return info
 
@@ -1174,15 +1269,21 @@ def build_coinbase(notify: Dict[str, Any], extranonce1: bytes, extranonce2_size:
     }
 
 
-def detect_coin(host: str) -> str:
-    """Detect the coin from the target host (best effort)."""
+def detect_coin(host: str, port: Optional[int] = None) -> str:
+    """Detect the coin from the target host, else from the local port."""
     h = (host or "").lower()
     if "btcsolo" in h or "ckpool" in h:
         return "BTC"
     if "dgbsolo" in h:
         return "DGB"
+    if "xecsolo" in h or "ecash" in h:
+        return "XEC"
     if "solobch" in h:
         return "BCH"
+    # local/unknown host: fall back to the pool's Stratum V1 port
+    by_port = {3333: "BCH", 3334: "BTC", 3335: "DGB", 3336: "XEC"}
+    if port in by_port:
+        return by_port[port]
     return "BTC"
 
 
@@ -1197,8 +1298,8 @@ def inspect_pool(
     insecure: bool,
     network: str,
 ) -> Dict[str, Any]:
-    coin = detect_coin(host)
-    decode_addresses = (coin == "BTC")
+    coin = detect_coin(host, port)
+    decode_addresses = True  # every supported coin decodes its own address format
     client = StratumClient(host=host, port=port, tls=tls, timeout=timeout, debug=debug, insecure=insecure)
     report: Dict[str, Any] = {
         "tool": "btc-stratum-inspector",
@@ -1207,7 +1308,8 @@ def inspect_pool(
         "worker": worker,
         "network_assumption": network,
         "coin": coin,
-        "address_decode": "BTC" if decode_addresses else "skipped",
+        "address_decode": {"BTC": "BTC (base58+bech32)", "DGB": "DGB (base58+bech32)",
+                            "BCH": "BCH (cashaddr)", "XEC": "XEC (cashaddr)"}.get(coin, "skipped"),
         "repo": "https://github.com/0c0d3/SHA256-Inspector",
         "timestamp_utc": utc(int(time.time())),
         "ok": False,
@@ -1302,25 +1404,14 @@ def inspect_pool(
 
         # parse coinbase tx
         tx = parse_tx(h2b(cb["coinbase_raw_hex"]))
-        if not decode_addresses:
-            # For DGB/BCH we only keep the script hex; no address decoding.
-            # For solo pools the payout outputs go to the worker address,
-            # except witness_commitment (OP_RETURN 0xaa) and op_return (OP_RETURN 0x14).
-            for v in tx.get("vouts", []):
-                spk = v.get("script_pubkey")
-                if isinstance(spk, dict) and "hex" in spk:
-                    hx = str(spk.get("hex") or "")
-                    v["script_pubkey"] = {"hex": hx}
-                    if not hx.startswith("6a"):
-                        v["script_pubkey"]["address"] = worker
-        # enrich output script addresses for selected network
-        if decode_addresses:
-            for v in tx.get("vouts", []):
-                spk = v.get("script_pubkey")
-                if isinstance(spk, dict) and "hex" in spk:
-                    decoded = decode_script_pubkey(h2b(spk["hex"]), network=network)
-                    # keep both: generic + network-specific
-                    v["script_pubkey"] = decoded
+        # Decode every output script with the coin's own address format
+        # (base58/bech32 for BTC and DGB, CashAddr for BCH and XEC).
+        for v in tx.get("vouts", []):
+            spk = v.get("script_pubkey")
+            if isinstance(spk, dict) and "hex" in spk:
+                decoded = decode_script_pubkey(h2b(spk["hex"]), network=network, coin=coin)
+                # keep both: generic + network-specific
+                v["script_pubkey"] = decoded
         report["coinbase_tx"] = tx
         report["coinbase_decoded"] = decode_coinbase(tx, extranonce1, extranonce2_size)
 
@@ -1331,7 +1422,7 @@ def inspect_pool(
             spk = v.get("script_pubkey", {})
             summary_outs.append({
                 "n": v.get("n"),
-                "value": fmt_btc(int(v.get("value_sat", 0))),
+                "value": fmt_coin(int(v.get("value_sat", 0)), coin),
                 "type": spk.get("type"),
                 "address": spk.get("address"),
             })
@@ -1339,7 +1430,7 @@ def inspect_pool(
             "height": report["coinbase_decoded"].get("height"),
             "coinbase_tag": report["coinbase_decoded"].get("coinbase_tag_utf8") or report["coinbase_decoded"].get("coinbase_tag_ascii"),
             "output_count": len(outs),
-            "total_output_value": fmt_btc(sum(int(v.get("value_sat", 0)) for v in outs)),
+            "total_output_value": fmt_coin(sum(int(v.get("value_sat", 0)) for v in outs), coin),
             "outputs": summary_outs,
             "witness_commitment": bool(report["coinbase_decoded"].get("witness_commitments")),
         }
@@ -1430,7 +1521,7 @@ def print_report(report: Dict[str, Any]) -> None:
         f"Size:       {tx.get('size')} bytes  (stripped {tx.get('stripped_size')}, weight {tx.get('weight')})",
         f"Version:    {tx.get('version')}  locktime={tx.get('locktime')}",
         f"Coinbase:   {dec.get('is_coinbase')}  BIP34 height={dec.get('height')}",
-        f"Output sum: {fmt_btc(int(dec.get('output_total_sat', 0)))}",
+        f"Output sum: {fmt_coin(int(dec.get('output_total_sat', 0)), report.get('coin'))}",
         f"Merkle root (computed): {cb.get('merkle_root')}",
     ]
     if dec.get("coinbase_tag_utf8"):
@@ -1468,11 +1559,11 @@ def print_report(report: Dict[str, Any]) -> None:
 
     # Outputs
     outs = tx.get("vouts", [])
-    olines: List[str] = [f"Outputs: {len(outs)}  Total: {fmt_btc(sum(int(v.get('value_sat',0)) for v in outs))}", ""]
+    olines: List[str] = [f"Outputs: {len(outs)}  Total: {fmt_coin(sum(int(v.get('value_sat',0)) for v in outs), report.get('coin'))}", ""]
     for v in outs:
         spk = v.get("script_pubkey", {})
         olines.append(f"-- Output #{v.get('n')} --")
-        olines.append(f"  Value:    {fmt_btc(int(v.get('value_sat',0)))}")
+        olines.append(f"  Value:    {fmt_coin(int(v.get('value_sat',0)), report.get('coin'))}")
         olines.append(f"  Type:     {spk.get('type')}")
         if spk.get("address"):
             olines.append(f"  Address:  {spk.get('address')}")
