@@ -867,8 +867,19 @@ def decode_coinbase(tx: Dict[str, Any], extranonce1: bytes, extranonce2_size: in
 
     # Tag: choose the longest push that is mostly text or contains readable chars,
     # excluding the first (height) and excluding extranonce-like blobs.
+    # The push parser cannot know where en1/en2 end (their bytes may look like
+    # opcodes), so strip the known extranonce bytes before parsing for the tag.
+    tag_script = script
+    if extranonce1:
+        _i = tag_script.find(extranonce1)
+        if _i >= 0:
+            tag_script = tag_script[:_i] + tag_script[_i + len(extranonce1):]
+    if extranonce2_size > 0:
+        _i = tag_script.find(b"\x00" * extranonce2_size)
+        if _i >= 0:
+            tag_script = tag_script[:_i] + tag_script[_i + extranonce2_size:]
     tag_candidate = None
-    for i, p in enumerate(pushes):
+    for i, p in enumerate(extract_pushes(tag_script)):
         if i == 0 and result.get("height") is not None:
             continue
         if extranonce1 and p == extranonce1:
@@ -1115,6 +1126,13 @@ class StratumClient:
             expect_id = msg_id
         deadline = time.time() + self.timeout
         while True:
+            # A response for this id may have arrived while waiting for an
+            # earlier request: consume the stash before reading the socket.
+            queue = getattr(self, "_queue", None)
+            if queue:
+                for i, stashed in enumerate(queue):
+                    if stashed.get("id") == expect_id:
+                        return queue.pop(i)
             remaining = deadline - time.time()
             if remaining <= 0:
                 raise StratumError(f"timeout waiting for response to {method} (id={expect_id})")

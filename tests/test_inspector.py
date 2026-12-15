@@ -139,7 +139,9 @@ class MockPool(unittest.TestCase):
             + insp.encode_varint(script_sig_len)
             + height_push
         )
-        self.coinb1 = prefix + self.en1
+        # build_coinbase appends extranonce1 after coinb1, so coinb1 must NOT
+        # include it (the old mock double-counted en1 and shifted the tx).
+        self.coinb1 = prefix
         self.coinb2 = (
             tag_push
             + b"\xff\xff\xff\xff"
