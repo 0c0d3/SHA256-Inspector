@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import binascii
 import hashlib
+import ipaddress
 import json
 import socket
 import ssl
@@ -189,6 +190,19 @@ def utc(ts: int) -> str:
         return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(ts))
     except Exception:
         return str(ts)
+
+
+def hex_to_int(h: Any) -> Optional[int]:
+    """Parse a pool-provided hex field without ever raising."""
+    try:
+        return int(str(h), 16)
+    except (TypeError, ValueError):
+        return None
+
+
+def _hex_to_utc(h: Any) -> Optional[str]:
+    ts = hex_to_int(h)
+    return utc(ts) if ts is not None else None
 
 
 def preview_ascii(b: bytes, limit: int = 140) -> str:
@@ -607,7 +621,9 @@ def extract_op_return_data(script: bytes) -> Optional[bytes]:
         return None
     i = 1
     out = bytearray()
-    if i < len(script) and script[i] in (0x4C, 0x4D, 0x4E) or (1 <= (script[i] if i < len(script) else 0xFF) <= 75):
+    # Explicit parentheses: `and` binds tighter than `or`, which made the
+    # original condition depend on evaluation order for the index guard.
+    if i < len(script) and (script[i] in (0x4C, 0x4D, 0x4E) or 1 <= script[i] <= 75):
         # parse pushes
         while i < len(script):
             op = script[i]
@@ -734,13 +750,11 @@ def parse_tx(tx: bytes) -> Dict[str, Any]:
             witnesses.append(items)
 
     if off + 4 > len(tx):
-        # allow missing locktime in malformed input? no, better fail loudly
-        if off > len(tx):
-            raise ValueError("tx parse overrun")
-        locktime = None
-    else:
-        locktime = le_u32(tx[off : off + 4])
-        off += 4
+        # A transaction always ends with a 4-byte locktime; a short tail means
+        # the input is truncated, so fail loudly instead of faking a parse.
+        raise ValueError("tx truncated in locktime")
+    locktime = le_u32(tx[off : off + 4])
+    off += 4
 
     remaining = tx[off:]
     return {
@@ -878,7 +892,9 @@ def decode_coinbase(tx: Dict[str, Any], extranonce1: bytes, extranonce2_size: in
     # extranonce detection
     full = script
     if extranonce1:
-        result["extranonce1_found"] = b2h(extranonce1) in b2h(full)
+        # Byte containment, not hex-substring: a hex substring match can hit
+        # at an odd nibble offset and report a false positive.
+        result["extranonce1_found"] = extranonce1 in full
     # heuristic: see if there is a placeholder region right after extranonce1
     if extranonce1 and extranonce2_size > 0:
         idx = full.find(extranonce1)
@@ -1036,7 +1052,12 @@ class StratumClient:
             if self.insecure:
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
-            self.sock = ctx.wrap_socket(raw, server_hostname=self.sni)
+            try:
+                self.sock = ctx.wrap_socket(raw, server_hostname=self.sni)
+            except Exception:
+                # Do not leak the TCP socket when the TLS handshake fails.
+                raw.close()
+                raise
         else:
             self.sock = raw
         self._log(f"connected to {self.host}:{self.port} tls={self.tls}")
@@ -1065,25 +1086,28 @@ class StratumClient:
     def recv_message(self) -> Dict[str, Any]:
         if not self.sock:
             raise StratumError("not connected")
-        while b"\n" not in self._buf:
-            chunk = self.sock.recv(65536)
-            if not chunk:
-                raise StratumError("connection closed by pool")
-            self._buf += chunk
-            if len(self._buf) > 2_000_000:
-                raise StratumError("buffer too large (pool sent too much data)")
-        line, self._buf = self._buf.split(b"\n", 1)
-        line = line.strip()
-        if not line:
-            return self.recv_message()
-        self._log(f"< {line.decode(errors='replace')}")
-        try:
-            msg = json.loads(line.decode())
-        except Exception as ex:
-            raise StratumError(f"invalid JSON from pool: {ex}: {line[:200]!r}") from ex
-        if not isinstance(msg, dict):
-            raise StratumError(f"unexpected message type: {type(msg).__name__}")
-        return msg
+        while True:
+            while b"\n" not in self._buf:
+                chunk = self.sock.recv(65536)
+                if not chunk:
+                    raise StratumError("connection closed by pool")
+                self._buf += chunk
+                if len(self._buf) > 2_000_000:
+                    raise StratumError("buffer too large (pool sent too much data)")
+            line, self._buf = self._buf.split(b"\n", 1)
+            line = line.strip()
+            if not line:
+                # Blank keep-alive line: loop instead of recursing (a pool
+                # sending many blank lines must not blow the recursion limit).
+                continue
+            self._log(f"< {line.decode(errors='replace')}")
+            try:
+                msg = json.loads(line.decode())
+            except Exception as ex:
+                raise StratumError(f"invalid JSON from pool: {ex}: {line[:200]!r}") from ex
+            if not isinstance(msg, dict):
+                raise StratumError(f"unexpected message type: {type(msg).__name__}")
+            return msg
 
     def request(self, method: str, params: List[Any], expect_id: Optional[int] = None) -> Dict[str, Any]:
         msg_id = self.send(method, params)
@@ -1150,7 +1174,9 @@ def parse_subscribe_result(result: Any) -> Tuple[Optional[bytes], int]:
                 extranonce1 = None
         if len(result) >= 3:
             try:
-                extranonce2_size = int(result[2])
+                # Pool-controlled: clamp to a sane range (0..32 bytes) so a
+                # negative or huge value cannot corrupt/explode the coinbase.
+                extranonce2_size = max(0, min(32, int(result[2])))
             except Exception:
                 pass
     return extranonce1, extranonce2_size
@@ -1269,8 +1295,20 @@ def build_coinbase(notify: Dict[str, Any], extranonce1: bytes, extranonce2_size:
     }
 
 
+def is_local_host(host: str) -> bool:
+    """True for loopback/private hostnames or IPs (local Spiral Pool nodes)."""
+    h = (host or "").lower()
+    if h in ("localhost", "::1") or h.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private or ip.is_link_local
+
+
 def detect_coin(host: str, port: Optional[int] = None) -> str:
-    """Detect the coin from the target host, else from the local port."""
+    """Detect the coin from the target host, else from the port for local hosts."""
     h = (host or "").lower()
     if "btcsolo" in h or "ckpool" in h:
         return "BTC"
@@ -1280,9 +1318,10 @@ def detect_coin(host: str, port: Optional[int] = None) -> str:
         return "XEC"
     if "solobch" in h:
         return "BCH"
-    # local/unknown host: fall back to the pool's Stratum V1 port
+    # Local/unknown host: fall back to the pool's Stratum V1 port. Public
+    # hostnames must not be guessed by port (3333 is BTC on many pools).
     by_port = {3333: "BCH", 3334: "BTC", 3335: "DGB", 3336: "XEC"}
-    if port in by_port:
+    if port in by_port and is_local_host(h):
         return by_port[port]
     return "BTC"
 
@@ -1378,7 +1417,7 @@ def inspect_pool(
             "version": notify["version"],
             "nbits": notify["nbits"],
             "ntime": notify["ntime"],
-            "ntime_human": utc(int(notify["ntime"], 16)) if notify["ntime"] else None,
+            "ntime_human": _hex_to_utc(notify["ntime"]),
             "clean_jobs": notify["clean_jobs"],
             "merkle_branch_count": len(notify["merkle_branch"]),
             "merkle_branch": notify["merkle_branch"],
@@ -1497,9 +1536,11 @@ def print_report(report: Dict[str, Any]) -> None:
 
     n = report.get("notify", {})
     d = report.get("difficulty", {})
+    ver = n.get("version")
+    ver_int = hex_to_int(ver) if ver else None
     lines = [
         f"Job ID:     {n.get('job_id')}",
-        f"Version:    {n.get('version')}  (int {int(n.get('version','0'),16) if n.get('version') else '?'})",
+        f"Version:    {ver}  (int {ver_int if ver_int is not None else '?'})",
         f"nBits:      {n.get('nbits')}  -> difficulty {d.get('difficulty_human','?')}",
         f"nTime:      {n.get('ntime')}  -> {n.get('ntime_human')}",
         f"Clean jobs: {n.get('clean_jobs')}",
